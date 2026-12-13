@@ -14,7 +14,8 @@ import org.json.JSONObject
 class ModuleRepoRepositoryImpl : ModuleRepoRepository {
 
     companion object {
-        private const val MODULES_URL = "https://modules.kernelsu.org/modules.json"
+        private const val MODULES_URL = "https://modules.kernelsu.org/api/v1/modules.json"
+        private const val BASE_URL = "https://modules.kernelsu.org"
     }
 
     override suspend fun fetchModules(): Result<List<RepoModule>> = withContext(Dispatchers.IO) {
@@ -30,7 +31,10 @@ class ModuleRepoRepositoryImpl : ModuleRepoRepository {
                 }
 
                 val body = response.body.string()
-                val json = JSONArray(body)
+                // New API returns {schemaVersion, buildId, modules:[...]}; keep a fallback
+                // for the old top-level JSONArray just in case.
+                val root = JSONObject(body)
+                val json = root.optJSONArray("modules") ?: JSONArray(body)
                 (0 until json.length()).mapNotNull { idx ->
                     val item = json.optJSONObject(idx) ?: return@mapNotNull null
                     parseRepoModule(item)
@@ -40,19 +44,19 @@ class ModuleRepoRepositoryImpl : ModuleRepoRepository {
     }
 
     private fun parseRepoModule(item: JSONObject): RepoModule? {
-        val moduleId = item.optString("moduleId", "")
+        val moduleId = item.optString("id", item.optString("moduleId", ""))
         if (moduleId.isEmpty()) return null
-        val moduleName = item.optString("moduleName", "")
+        val moduleName = item.optString("name", item.optString("moduleName", ""))
+
+        // New API: authors: [{name, url}]; old API: authors: [{name, link}]
         val authorsArray = item.optJSONArray("authors")
         val authorList = if (authorsArray != null) {
             (0 until authorsArray.length())
                 .mapNotNull { idx ->
                     val authorObj = authorsArray.optJSONObject(idx) ?: return@mapNotNull null
                     val name = authorObj.optString("name", "").trim()
-                    var link = authorObj.optString("link", "").trim()
-                    if (link.startsWith("`") && link.endsWith("`") && link.length >= 2) {
-                        link = link.substring(1, link.length - 1)
-                    }
+                    var link = authorObj.optString("url", authorObj.optString("link", "")).trim()
+                    link = stripTicks(link)
                     if (name.isEmpty()) null else Author(name = name, link = link)
                 }
         } else {
@@ -61,7 +65,7 @@ class ModuleRepoRepositoryImpl : ModuleRepoRepository {
         val authors = if (authorList.isNotEmpty()) authorList.joinToString(", ") { it.name } else item.optString("authors", "")
         val summary = item.optString("summary", "")
         val metamodule = item.optBoolean("metamodule", false)
-        val stargazerCount = item.optInt("stargazerCount", 0)
+        val stargazerCount = item.optInt("stars", item.optInt("stargazerCount", 0))
         val updatedAt = item.optString("updatedAt", "")
         val createdAt = item.optString("createdAt", "")
 
@@ -69,22 +73,15 @@ class ModuleRepoRepositoryImpl : ModuleRepoRepository {
         var latestReleaseTime = ""
         var latestVersionCode = 0
         var latestAsset: ReleaseAsset? = null
-        val lr = item.optJSONObject("latestRelease")
-        if (lr != null) {
-            val lrName = lr.optString("name", lr.optString("version", ""))
-            val lrTime = lr.optString("time", "")
-            var lrUrl = lr.optString("downloadUrl", "")
-            lrUrl = lrUrl.trim().let {
-                var s = it
-                if (s.startsWith("`") && s.endsWith("`") && s.length >= 2) {
-                    s = s.substring(1, s.length - 1)
-                }
-                s
-            }
 
+        // New API: stable:{version, versionCode, publishedAt}; old API: latestRelease:{name, version, time, downloadUrl}
+        val stable = item.optJSONObject("stable")
+        val lr = stable ?: item.optJSONObject("latestRelease")
+        if (lr != null) {
             latestVersionCode = lr.optInt("versionCode", 0)
-            latestRelease = lrName
-            latestReleaseTime = lrTime
+            latestRelease = lr.optString("version", lr.optString("name", lr.optString("version", "")))
+            latestReleaseTime = lr.optString("publishedAt", lr.optString("time", ""))
+            var lrUrl = stripTicks(lr.optString("downloadUrl", ""))
             if (lrUrl.isNotEmpty()) {
                 val fileName = lrUrl.substringAfterLast('/')
                 latestAsset = ReleaseAsset(name = fileName, downloadUrl = lrUrl, size = 0L)
@@ -106,5 +103,10 @@ class ModuleRepoRepositoryImpl : ModuleRepoRepository {
             latestVersionCode = latestVersionCode,
             latestAsset = latestAsset,
         )
+    }
+
+    private fun stripTicks(s: String): String {
+        val t = s.trim()
+        return if (t.startsWith("`") && t.endsWith("`") && t.length >= 2) t.substring(1, t.length - 1) else t
     }
 }
