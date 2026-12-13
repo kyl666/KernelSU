@@ -35,7 +35,7 @@ data class ReleaseAssetInfo(
 )
 
 fun sanitizeVersionString(version: String): String {
-    return version.replace(Regex("[^a-zA-Z0-9.\\-_]"), "_")
+    return version.replace(Regex("[^a-zA-Z0-9._-]"), "_")
 }
 
 fun stripTicks(s: String): String {
@@ -43,9 +43,11 @@ fun stripTicks(s: String): String {
     return if (t.startsWith("`") && t.endsWith("`") && t.length >= 2) t.substring(1, t.length - 1) else t
 }
 
+private const val BASE_URL = "https://modules.kernelsu.org"
+
 fun fetchReleaseDescriptionHtml(moduleId: String, latestTag: String): String? {
     if (!isNetworkAvailable(ksuApp)) return null
-    val url = "https://modules.kernelsu.org/module/$moduleId.json"
+    val url = "$BASE_URL/api/v1/modules/$moduleId.json"
     return runCatching {
         ksuApp.okhttpClient.newCall(Request.Builder().url(url).build()).execute().use { resp ->
             if (!resp.isSuccessful) null else {
@@ -55,11 +57,11 @@ fun fetchReleaseDescriptionHtml(moduleId: String, latestTag: String): String? {
                 var fallbackHtml: String? = null
                 for (i in 0 until releasesArray.length()) {
                     val r = releasesArray.optJSONObject(i) ?: continue
-                    val descHtml = r.optString("descriptionHTML", "")
+                    val descHtml = r.optString("changelogHtml", r.optString("descriptionHTML", ""))
                     if (fallbackHtml == null && descHtml.isNotBlank()) {
                         fallbackHtml = descHtml
                     }
-                    val rname = r.optString("name", r.optString("tagName", r.optString("version", "")))
+                    val rname = r.optString("name", r.optString("tag", r.optString("tagName", r.optString("version", ""))))
                     if (rname == latestTag && descHtml.isNotBlank()) {
                         return@use descHtml
                     }
@@ -73,55 +75,88 @@ fun fetchReleaseDescriptionHtml(moduleId: String, latestTag: String): String? {
 
 fun fetchModuleDetail(moduleId: String): ModuleDetail? {
     if (!isNetworkAvailable(ksuApp)) return null
-    val url = "https://modules.kernelsu.org/module/$moduleId.json"
+    val url = "$BASE_URL/api/v1/modules/$moduleId.json"
     return runCatching {
         ksuApp.okhttpClient.newCall(Request.Builder().url(url).build()).execute().use { resp ->
             if (!resp.isSuccessful) return@use null
             val body = resp.body.string()
             val obj = JSONObject(body)
-            val readme = obj.optString("readme", "")
-            val readmeHtml = obj.optString("readmeHTML", "")
-            val homepageUrl = stripTicks(obj.optString("homepageUrl", ""))
-            val sourceUrl = stripTicks(obj.optString("sourceUrl", ""))
-            val url = stripTicks(obj.optString("url", ""))
-            val lr = obj.optJSONObject("latestRelease")
+
+            val readmeRel = obj.optString("readme", "")
+            val readmeHtml = fetchReadmeHtml(readmeRel) ?: obj.optString("readmeHTML", "")
+            val readme = readmeHtml
+
+            val homepageUrl = stripTicks(obj.optString("homepage", obj.optString("homepageUrl", "")))
+            val sourceObj = obj.optJSONObject("source")
+            val sourceUrl = stripTicks(
+                sourceObj?.optString("url", "") ?: obj.optString("sourceUrl", "")
+            )
+            val url = stripTicks(obj.optString("url", homepageUrl))
+
+            val stable = obj.optJSONObject("stable")
             var latestTag: String
             var latestTime = ""
             var latestAssetName: String? = null
             var latestAssetUrl: String? = null
-            if (lr != null) {
-                latestTag = lr.optString("name", lr.optString("version", ""))
-                latestTime = lr.optString("time", "")
-                var urlDl = lr.optString("downloadUrl", "")
-                urlDl = stripTicks(urlDl)
-                if (urlDl.isNotEmpty()) {
-                    latestAssetName = urlDl.substringAfterLast('/')
-                    latestAssetUrl = urlDl
+            if (stable != null) {
+                latestTag = stable.optString("version", "")
+                latestTime = stable.optString("publishedAt", "")
+                val releasesArray = obj.optJSONArray("releases")
+                if (releasesArray != null) {
+                    for (i in 0 until releasesArray.length()) {
+                        val r = releasesArray.optJSONObject(i) ?: continue
+                        if (r.optString("version", "") == latestTag || r.optString("tag", "") == latestTag) {
+                            val zip = r.optJSONObject("zip")
+                            if (zip != null) {
+                                latestAssetUrl = stripTicks(zip.optString("url", ""))
+                                latestAssetName = zip.optString("name", latestAssetUrl?.substringAfterLast('/') ?: "")
+                            }
+                            break
+                        }
+                    }
                 }
             } else {
-                latestTag = obj.optString("latestRelease", "")
+                val lr = obj.optJSONObject("latestRelease")
+                if (lr != null) {
+                    latestTag = lr.optString("name", lr.optString("version", ""))
+                    latestTime = lr.optString("time", "")
+                    latestAssetUrl = stripTicks(lr.optString("downloadUrl", ""))
+                    latestAssetName = latestAssetUrl?.substringAfterLast('/')
+                } else {
+                    latestTag = obj.optString("latestRelease", "")
+                }
             }
 
             val releasesArray = obj.optJSONArray("releases")
             val releases = if (releasesArray != null) {
                 (0 until releasesArray.length()).mapNotNull { rIdx ->
                     val r = releasesArray.optJSONObject(rIdx) ?: return@mapNotNull null
-                    val rname = r.optString("name", r.optString("tagName", r.optString("version", "")))
+                    val rname = r.optString("name", r.optString("tag", r.optString("tagName", r.optString("version", ""))))
                     val publishedAt = r.optString("publishedAt", "")
-                    val descHtml = r.optString("descriptionHTML", "")
-                    val assetsArray = r.optJSONArray("releaseAssets") ?: JSONArray()
-                    val assets = (0 until assetsArray.length()).mapNotNull { aIdx ->
-                        val a = assetsArray.optJSONObject(aIdx) ?: return@mapNotNull null
-                        val aname = a.optString("name", "")
-                        var adl = a.optString("downloadUrl", "")
-                        adl = stripTicks(adl)
-                        val asz = a.optLong("size", 0L)
-                        val dcnt = a.optInt("downloadCount", 0)
-                        if (aname.isEmpty() || adl.isEmpty()) null else ReleaseAssetInfo(aname, adl, asz, dcnt)
+                    val descHtml = r.optString("changelogHtml", r.optString("descriptionHTML", ""))
+
+                    val zip = r.optJSONObject("zip")
+                    val assets = if (zip != null) {
+                        val zurl = stripTicks(zip.optString("url", ""))
+                        val zname = zip.optString("name", zurl.substringAfterLast('/'))
+                        val zsize = zip.optLong("size", 0L)
+                        if (zurl.isEmpty()) emptyList() else listOf(
+                            ReleaseAssetInfo(zname, zurl, zsize, 0)
+                        )
+                    } else {
+                        val assetsArray = r.optJSONArray("releaseAssets") ?: JSONArray()
+                        (0 until assetsArray.length()).mapNotNull { aIdx ->
+                            val a = assetsArray.optJSONObject(aIdx) ?: return@mapNotNull null
+                            val aname = a.optString("name", "")
+                            val adl = stripTicks(a.optString("downloadUrl", ""))
+                            val asz = a.optLong("size", 0L)
+                            val dcnt = a.optInt("downloadCount", 0)
+                            if (aname.isEmpty() || adl.isEmpty()) null else ReleaseAssetInfo(aname, adl, asz, dcnt)
+                        }
                     }
                     ReleaseInfo(
                         name = rname,
-                        tagName = r.optString("tagName", rname),
+                        tagName = r.optString("tag", r.optString("tagName", rname)),
                         publishedAt = publishedAt,
                         descriptionHTML = descHtml,
                         assets = assets
@@ -141,6 +176,21 @@ fun fetchModuleDetail(moduleId: String): ModuleDetail? {
                 sourceUrl = sourceUrl,
                 url = url
             )
+        }
+    }.getOrNull()
+}
+
+private fun fetchReadmeHtml(rel: String): String? {
+    if (rel.isEmpty()) return null
+    val full = when {
+        rel.startsWith("http") -> rel
+        rel.startsWith("/") -> BASE_URL + rel
+        rel.startsWith("api/") -> "$BASE_URL/$rel"
+        else -> "$BASE_URL/$rel"
+    }
+    return runCatching {
+        ksuApp.okhttpClient.newCall(Request.Builder().url(full).build()).execute().use { resp ->
+            if (!resp.isSuccessful) null else resp.body.string()
         }
     }.getOrNull()
 }
