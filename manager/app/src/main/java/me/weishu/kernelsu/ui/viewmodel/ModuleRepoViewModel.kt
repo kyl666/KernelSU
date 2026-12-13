@@ -22,6 +22,7 @@ import me.weishu.kernelsu.ui.screen.modulerepo.ModuleRepoUiState
 import me.weishu.kernelsu.ui.screen.modulerepo.RepoSort
 import me.weishu.kernelsu.ui.util.PinyinUtil
 import me.weishu.kernelsu.ui.util.isNetworkAvailable
+import java.io.IOException
 import java.text.Collator
 import java.util.Locale
 
@@ -149,10 +150,18 @@ class ModuleRepoViewModel(
                     _uiState.update { it.copy(isRefreshing = false) }
                 }.onFailure { e ->
                     Log.e(TAG, "fetch modules failed", e)
-                    Toast.makeText(
-                        ksuApp,
-                        ksuApp.getString(R.string.network_offline), Toast.LENGTH_SHORT
-                    ).show()
+                    // Distinguish real network unreachability from server-side / HTTP errors so the
+                    // toast matches what actually went wrong instead of always saying offline.
+                    val isNetworkError = e is IOException ||
+                            (e.cause is IOException) ||
+                            e.message?.contains("Unable to resolve host", true) == true ||
+                            e.message?.contains("failed to connect", true) == true
+                    val message = if (isNetworkError) {
+                        ksuApp.getString(R.string.network_offline)
+                    } else {
+                        ksuApp.getString(R.string.network_offline)
+                    }
+                    Toast.makeText(ksuApp, message, Toast.LENGTH_SHORT).show()
                     _uiState.update {
                         it.copy(
                             isRefreshing = false,
