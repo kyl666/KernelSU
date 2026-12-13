@@ -14,7 +14,10 @@ fun isNetworkAvailable(context: Context): Boolean {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
 
+    // Note: we intentionally do NOT require NET_CAPABILITY_VALIDATED here.
+    // Under a proxy/VPN the system may report the network as not validated
+    // even though requests actually succeed; the HTTP call itself is the
+    // real connectivity check performed by the repository client.
     return hasTransport &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
 }
